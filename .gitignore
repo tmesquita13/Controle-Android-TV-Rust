@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.pdb
+*.pem
+tv_settings.ini
+tv_config.txt
