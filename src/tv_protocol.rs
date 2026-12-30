@@ -168,6 +168,7 @@ fn base64_decode(s: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+#[allow(deprecated)]
 fn build_tls_config(
     id: &ClientIdentity,
     captured: Arc<Mutex<Option<Vec<u8>>>>,

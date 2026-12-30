@@ -1,22 +1,26 @@
 #![windows_subsystem = "windows"]
 
+mod adb;
+mod network;
 mod tv_protocol;
 
-use std::collections::HashMap;
 use std::fs;
-use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
-use std::process::Command;
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 use std::time::Duration;
+
+use network::{
+    detect_subnet_prefix, fetch_tv_name, mdns_discover_names, read_ssh_banner,
+    ssdp_discover_names, test_port,
+};
 
 use eframe::egui;
 use muda::{Menu, MenuEvent, MenuItem};
 use tray_icon::{Icon as TrayIconImg, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent};
 use tv_protocol::{
     connect_tv, fetch_device_info_name, finish_pairing, get_or_create_identity, send_key,
-    start_pairing, ClientIdentity, PairingSession, TvSession,
+    send_key_long, start_pairing, ClientIdentity, PairingSession, TvSession,
 };
 
 #[derive(Clone, PartialEq)]
@@ -56,12 +60,44 @@ enum TvAction {
     Key(u32),
     TypeText(String),
     Backspace,
+    Sleep,
+}
+
+#[derive(Clone)]
+enum ConfirmAction {
+    Reboot,
+    Shutdown,
+    UninstallApp(String, String),
+}
+
+#[derive(Clone)]
+struct InstalledApp {
+    package: String,
+    name: String,
+    is_system: bool,
+}
+
+fn friendly_package_name(pkg: &str) -> String {
+    for (known_pkg, name, _) in KNOWN_TV_APPS {
+        if *known_pkg == pkg {
+            return (*name).to_string();
+        }
+    }
+    let last = pkg.rsplit('.').next().unwrap_or(pkg);
+    let mut chars = last.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => pkg.to_string(),
+    }
 }
 
 enum UiEvent {
     Status(String, bool),
+    Connected(String, String),
     ScanDone(Vec<ScanItem>),
     AppsSynced(Vec<AppShortcut>, String),
+    InstalledAppsLoaded(Vec<InstalledApp>, String),
+    AppUninstalled(String, bool, String),
     PairReady,
     PairError(String),
 }
@@ -76,6 +112,7 @@ struct RemoteApp {
     ip_shared: Arc<Mutex<String>>,
 
     ip_input: String,
+    device_name: String,
     tv_text_input: String,
     scanned_items: Vec<ScanItem>,
     scanning: bool,
@@ -92,6 +129,13 @@ struct RemoteApp {
     show_pin_modal: bool,
     show_power_modal: bool,
     show_shortcuts_modal: bool,
+    show_apps_manager_modal: bool,
+    pending_confirm: Option<ConfirmAction>,
+    installed_apps: Vec<InstalledApp>,
+    loading_installed_apps: bool,
+    show_system_apps: bool,
+    apps_filter: String,
+    apps_manager_status: String,
     pin_input: String,
     paired: bool,
     keyboard_nav: bool,
@@ -104,14 +148,17 @@ struct RemoteApp {
 fn save_settings(
     dir: &PathBuf,
     ip: &str,
+    device_name: &str,
     paired: bool,
     keyboard_nav: bool,
     minimize_to_tray: bool,
     shortcuts: &[AppShortcut],
 ) {
+    let clean_name = device_name.replace(['\n', '\r'], " ").trim().to_string();
     let mut content = format!(
-        "ip={}\npaired={}\nkeyboard_nav={}\nminimize_to_tray={}\n",
+        "ip={}\ndevice_name={}\npaired={}\nkeyboard_nav={}\nminimize_to_tray={}\n",
         ip,
+        clean_name,
         if paired { 1 } else { 0 },
         if keyboard_nav { 1 } else { 0 },
         if minimize_to_tray { 1 } else { 0 }
@@ -124,8 +171,9 @@ fn save_settings(
     let _ = fs::write(dir.join("tv_settings.ini"), content);
 }
 
-fn load_settings(dir: &PathBuf) -> (String, bool, bool, bool, Vec<AppShortcut>) {
+fn load_settings(dir: &PathBuf) -> (String, String, bool, bool, bool, Vec<AppShortcut>) {
     let mut ip = "192.168.2.119".to_string();
+    let mut device_name = String::new();
     let mut paired = false;
     let mut keyboard_nav = true;
     let mut minimize_to_tray = true;
@@ -137,6 +185,8 @@ fn load_settings(dir: &PathBuf) -> (String, bool, bool, bool, Vec<AppShortcut>) 
                 if !v.trim().is_empty() {
                     ip = v.trim().to_string();
                 }
+            } else if let Some(v) = line.strip_prefix("device_name=") {
+                device_name = v.trim().to_string();
             } else if let Some(v) = line.strip_prefix("paired=") {
                 paired = v.trim() == "1";
             } else if let Some(v) = line.strip_prefix("keyboard_nav=") {
@@ -162,7 +212,38 @@ fn load_settings(dir: &PathBuf) -> (String, bool, bool, bool, Vec<AppShortcut>) 
             paired = true;
         }
     }
-    (ip, paired, keyboard_nav, minimize_to_tray, shortcuts)
+    (ip, device_name, paired, keyboard_nav, minimize_to_tray, shortcuts)
+}
+
+fn resolve_device_name(ip: &str, id: &ClientIdentity) -> String {
+    let mut name = if test_port(ip, 8008, 250) {
+        fetch_tv_name(ip)
+    } else {
+        String::new()
+    };
+    if name.is_empty() && test_port(ip, 5555, 150) {
+        if let Some(s) = adb::get_device_name(ip) {
+            name = s;
+        }
+    }
+    if name.is_empty() {
+        if let Some(dname) = fetch_device_info_name(ip, id) {
+            name = dname;
+        }
+    }
+    name
+}
+
+fn extract_name_from_label(label: &str) -> String {
+    if let Some((_, rest)) = label.split_once(" - ") {
+        let cleaned = rest
+            .replace("[Android TV]", "")
+            .replace("[Porta TV]", "")
+            .trim()
+            .to_string();
+        return cleaned;
+    }
+    String::new()
 }
 
 fn dist_to_segment(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
@@ -218,314 +299,6 @@ fn extract_ip(raw: &str) -> String {
     raw.trim().to_string()
 }
 
-fn detect_subnet_prefix() -> String {
-    if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        if sock.connect("8.8.8.8:80").is_ok() {
-            if let Ok(addr) = sock.local_addr() {
-                let ip_str = addr.ip().to_string();
-                let parts: Vec<&str> = ip_str.split('.').collect();
-                if parts.len() == 4 {
-                    return format!("{}.{}.{}", parts[0], parts[1], parts[2]);
-                }
-            }
-        }
-    }
-    "192.168.2".to_string()
-}
-
-fn test_port(ip: &str, port: u16, timeout_ms: u64) -> bool {
-    if let Ok(addr) = format!("{}:{}", ip, port).parse::<SocketAddr>() {
-        TcpStream::connect_timeout(&addr, Duration::from_millis(timeout_ms)).is_ok()
-    } else {
-        false
-    }
-}
-
-fn extract_json_str(body: &str, key: &str) -> Option<String> {
-    let pat = format!("\"{}\"", key);
-    let idx = body.find(&pat)?;
-    let rest = body[idx + pat.len()..].trim_start();
-    let rest = rest.strip_prefix(':')?.trim_start();
-    let rest = rest.strip_prefix('"')?;
-    let end = rest.find('"')?;
-    let val = rest[..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
-    }
-}
-
-fn extract_xml_tag(body: &str, tag: &str) -> Option<String> {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let start = body.find(&open)? + open.len();
-    let end = body[start..].find(&close)? + start;
-    let val = body[start..end].trim();
-    if val.is_empty() {
-        None
-    } else {
-        Some(val.to_string())
-    }
-}
-
-fn fetch_tv_name(ip: &str) -> String {
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(800))
-        .build();
-
-    let eureka_url = format!("http://{}:8008/setup/eureka_info", ip);
-    if let Ok(resp) = agent.get(&eureka_url).call() {
-        if let Ok(body) = resp.into_string() {
-            if let Some(name) = extract_json_str(&body, "name") {
-                return name;
-            }
-        }
-    }
-
-    let dial_url = format!("http://{}:8008/ssdp/device-desc.xml", ip);
-    if let Ok(resp) = agent.get(&dial_url).call() {
-        if let Ok(body) = resp.into_string() {
-            if let Some(name) = extract_xml_tag(&body, "friendlyName") {
-                return name;
-            }
-        }
-    }
-
-    String::new()
-}
-
-fn read_dns_name(pkt: &[u8], mut pos: usize) -> Option<(String, usize)> {
-    let mut labels = Vec::new();
-    let mut jumped = false;
-    let mut end_pos = pos;
-    let mut hops = 0;
-
-    while pos < pkt.len() && hops < 32 {
-        let len = pkt[pos];
-        if len == 0 {
-            if !jumped {
-                end_pos = pos + 1;
-            }
-            return Some((labels.join("."), end_pos));
-        }
-        if (len & 0xC0) == 0xC0 {
-            if pos + 1 >= pkt.len() {
-                return None;
-            }
-            if !jumped {
-                end_pos = pos + 2;
-                jumped = true;
-            }
-            let offset = (((len & 0x3F) as usize) << 8) | (pkt[pos + 1] as usize);
-            pos = offset;
-            hops += 1;
-        } else {
-            let l = len as usize;
-            pos += 1;
-            if pos + l > pkt.len() {
-                return None;
-            }
-            labels.push(String::from_utf8_lossy(&pkt[pos..pos + l]).to_string());
-            pos += l;
-        }
-    }
-    None
-}
-
-fn build_mdns_ptr_query(service: &str) -> Vec<u8> {
-    let mut pkt = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
-    for part in service.split('.') {
-        if !part.is_empty() {
-            pkt.push(part.len() as u8);
-            pkt.extend_from_slice(part.as_bytes());
-        }
-    }
-    pkt.push(0);
-    pkt.extend_from_slice(&[0, 12, 0x80, 1]); // PTR, IN + QU (unicast response)
-    pkt
-}
-
-fn mdns_discover_names() -> HashMap<String, String> {
-    let mut names_by_ip: HashMap<String, String> = HashMap::new();
-    let sock = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(_) => return names_by_ip,
-    };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
-
-    for svc in [
-        "_googlecast._tcp.local",
-        "_androidtvremote2._tcp.local",
-        "_dial-multiscreen._tcp.local",
-    ] {
-        let q = build_mdns_ptr_query(svc);
-        let _ = sock.send_to(&q, "224.0.0.251:5353");
-    }
-
-    let mut target_to_ip: HashMap<String, String> = HashMap::new();
-    let mut instance_to_target: HashMap<String, String> = HashMap::new();
-    let mut instance_to_fn: HashMap<String, String> = HashMap::new();
-
-    let start = std::time::Instant::now();
-    let mut buf = [0u8; 4096];
-    while start.elapsed() < Duration::from_millis(800) {
-        let (n, src) = match sock.recv_from(&mut buf) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let pkt = &buf[..n];
-        if pkt.len() < 12 {
-            continue;
-        }
-        let qd = u16::from_be_bytes([pkt[4], pkt[5]]) as usize;
-        let an = u16::from_be_bytes([pkt[6], pkt[7]]) as usize;
-        let ns = u16::from_be_bytes([pkt[8], pkt[9]]) as usize;
-        let ar = u16::from_be_bytes([pkt[10], pkt[11]]) as usize;
-
-        let mut pos = 12;
-        for _ in 0..qd {
-            if let Some((_, next)) = read_dns_name(pkt, pos) {
-                pos = next + 4;
-            } else {
-                break;
-            }
-        }
-        for _ in 0..(an + ns + ar) {
-            let (rr_name, next) = match read_dns_name(pkt, pos) {
-                Some(v) => v,
-                None => break,
-            };
-            if next + 10 > pkt.len() {
-                break;
-            }
-            let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
-            let rdlen = u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]) as usize;
-            let rdata_start = next + 10;
-            if rdata_start + rdlen > pkt.len() {
-                break;
-            }
-            let rdata = &pkt[rdata_start..rdata_start + rdlen];
-
-            match rtype {
-                1 if rdlen == 4 => {
-                    let ip = format!("{}.{}.{}.{}", rdata[0], rdata[1], rdata[2], rdata[3]);
-                    target_to_ip.insert(rr_name.to_lowercase(), ip);
-                }
-                12 => {
-                    if let Some((inst, _)) = read_dns_name(pkt, rdata_start) {
-                        if let Some(short) = inst.split('.').next() {
-                            if !short.is_empty() {
-                                names_by_ip
-                                    .entry(src.ip().to_string())
-                                    .or_insert_with(|| short.to_string());
-                            }
-                        }
-                    }
-                }
-                33 if rdlen >= 6 => {
-                    if let Some((target, _)) = read_dns_name(pkt, rdata_start + 6) {
-                        instance_to_target.insert(rr_name.to_lowercase(), target.to_lowercase());
-                    }
-                }
-                16 => {
-                    let mut p = 0;
-                    while p < rdata.len() {
-                        let l = rdata[p] as usize;
-                        p += 1;
-                        if p + l > rdata.len() {
-                            break;
-                        }
-                        let kv = String::from_utf8_lossy(&rdata[p..p + l]);
-                        if let Some(fn_val) = kv.strip_prefix("fn=") {
-                            if !fn_val.trim().is_empty() {
-                                instance_to_fn
-                                    .insert(rr_name.to_lowercase(), fn_val.trim().to_string());
-                            }
-                        }
-                        p += l;
-                    }
-                }
-                _ => {}
-            }
-            pos = rdata_start + rdlen;
-        }
-    }
-
-    for (inst, target) in instance_to_target {
-        if let Some(ip) = target_to_ip.get(&target) {
-            if let Some(friendly) = instance_to_fn.get(&inst) {
-                names_by_ip.insert(ip.clone(), friendly.clone());
-            } else if let Some(short) = inst.split('.').next() {
-                names_by_ip
-                    .entry(ip.clone())
-                    .or_insert_with(|| short.to_string());
-            }
-        }
-    }
-
-    names_by_ip
-}
-
-fn ssdp_discover_names() -> HashMap<String, String> {
-    let mut names: HashMap<String, String> = HashMap::new();
-    let sock = match UdpSocket::bind("0.0.0.0:0") {
-        Ok(s) => s,
-        Err(_) => return names,
-    };
-    let _ = sock.set_read_timeout(Some(Duration::from_millis(120)));
-
-    for st in [
-        "urn:dial-multiscreen-org:service:dial:1",
-        "ssdp:all",
-    ] {
-        let req = format!(
-            "M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: {}\r\n\r\n",
-            st
-        );
-        let _ = sock.send_to(req.as_bytes(), "239.255.255.250:1900");
-    }
-
-    let mut locations: HashMap<String, String> = HashMap::new();
-    let start = std::time::Instant::now();
-    let mut buf = [0u8; 2048];
-    while start.elapsed() < Duration::from_millis(700) {
-        let (n, src) = match sock.recv_from(&mut buf) {
-            Ok(v) => v,
-            Err(_) => continue,
-        };
-        let ip = src.ip().to_string();
-        if locations.contains_key(&ip) {
-            continue;
-        }
-        let text = String::from_utf8_lossy(&buf[..n]);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            if trimmed.len() > 9 && trimmed[..9].eq_ignore_ascii_case("location:") {
-                let url = trimmed[9..].trim().to_string();
-                if url.starts_with("http://") {
-                    locations.insert(ip.clone(), url);
-                    break;
-                }
-            }
-        }
-    }
-
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_millis(600))
-        .build();
-    for (ip, url) in locations {
-        if let Ok(resp) = agent.get(&url).call() {
-            if let Ok(body) = resp.into_string() {
-                if let Some(friendly) = extract_xml_tag(&body, "friendlyName") {
-                    names.insert(ip, friendly);
-                }
-            }
-        }
-    }
-    names
-}
-
 fn normalize_pt_char(ch: char) -> char {
     match ch {
         'á' | 'à' | 'ã' | 'â' | 'ä' | 'Á' | 'À' | 'Ã' | 'Â' | 'Ä' => 'a',
@@ -564,6 +337,31 @@ fn char_to_android_keycode(raw: char) -> Option<u32> {
     }
 }
 
+fn get_persistent_dir() -> PathBuf {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."));
+
+    let cfg_dir = std::env::var_os("APPDATA")
+        .map(|a| PathBuf::from(a).join("ControleAndroidTV"))
+        .unwrap_or_else(|| exe_dir.clone());
+
+    let _ = fs::create_dir_all(&cfg_dir);
+
+    if cfg_dir != exe_dir {
+        for fname in ["androidtv_cert.pem", "androidtv_key.pem", "tv_settings.ini"] {
+            let dst = cfg_dir.join(fname);
+            let src = exe_dir.join(fname);
+            if !dst.exists() && src.exists() {
+                let _ = fs::copy(&src, &dst);
+            }
+        }
+    }
+
+    cfg_dir
+}
+
 impl RemoteApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let mut visuals = egui::Visuals::dark();
@@ -575,12 +373,10 @@ impl RemoteApp {
         visuals.selection.stroke = egui::Stroke::new(1.0_f32, egui::Color32::BLACK);
         cc.egui_ctx.set_visuals(visuals);
 
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
+        let exe_dir = get_persistent_dir();
 
-        let (default_ip, paired, keyboard_nav, minimize_to_tray, shortcuts) = load_settings(&exe_dir);
+        let (default_ip, default_name, paired, keyboard_nav, minimize_to_tray, shortcuts) =
+            load_settings(&exe_dir);
 
         let identity = get_or_create_identity(&exe_dir).expect("Falha ao criar certificado");
         let session = Arc::new(Mutex::new(None));
@@ -632,6 +428,7 @@ impl RemoteApp {
                                             send_key(s, 67)
                                         }
                                     }
+                                    TvAction::Sleep => send_key_long(s, 26, 1000),
                                 }
                             };
                             let ok = if let Some(ref mut s) = *guard {
@@ -644,8 +441,9 @@ impl RemoteApp {
                                 if let Ok(mut s) = connect_tv(&ip, &id_w) {
                                     if exec_action(&mut s, &action).is_ok() {
                                         *guard = Some(s);
+                                        let dname = resolve_device_name(&ip, &id_w);
                                         if let Ok(mut q) = events_w.lock() {
-                                            q.push(UiEvent::Status(format!("Conectado em {}", ip), true));
+                                            q.push(UiEvent::Connected(ip, dname));
                                         }
                                         ctx_w.request_repaint();
                                         continue;
@@ -756,6 +554,7 @@ fn restore_native_window() {}
             action_tx,
             ip_shared,
             ip_input: default_ip,
+            device_name: default_name,
             tv_text_input: String::new(),
             scanned_items: Vec::new(),
             scanning: false,
@@ -770,6 +569,13 @@ fn restore_native_window() {}
             show_pin_modal: false,
             show_power_modal: false,
             show_shortcuts_modal: false,
+            show_apps_manager_modal: false,
+            pending_confirm: None,
+            installed_apps: Vec::new(),
+            loading_installed_apps: false,
+            show_system_apps: false,
+            apps_filter: String::new(),
+            apps_manager_status: String::new(),
             pin_input: String::new(),
             paired,
             keyboard_nav,
@@ -799,6 +605,7 @@ fn restore_native_window() {}
         let kb = self.keyboard_nav;
         let tray = self.minimize_to_tray;
         let shortcuts = self.shortcuts.clone();
+        let existing_name = self.device_name.clone();
 
         thread::spawn(move || {
             let mut res = connect_tv(&ip, &id);
@@ -811,9 +618,13 @@ fn restore_native_window() {}
                     if let Ok(mut g) = sess.lock() {
                         *g = Some(s);
                     }
-                    save_settings(&dir, &ip, true, kb, tray, &shortcuts);
+                    let mut resolved = resolve_device_name(&ip, &id);
+                    if resolved.is_empty() {
+                        resolved = existing_name;
+                    }
+                    save_settings(&dir, &ip, &resolved, true, kb, tray, &shortcuts);
                     if let Ok(mut q) = events.lock() {
-                        q.push(UiEvent::Status(format!("Conectado em {}", ip), true));
+                        q.push(UiEvent::Connected(ip, resolved));
                     }
                 }
                 Err(err) => {
@@ -843,22 +654,11 @@ fn restore_native_window() {}
         let events = self.events.clone();
 
         thread::spawn(move || {
-            let target = format!("{}:5555", ip);
-            let _ = Command::new("adb").args(["connect", &target]).output();
-            let adb_out = Command::new("adb")
-                .args(["-s", &target, "shell", "pm", "list", "packages"])
-                .output();
-
-            let (apps, note) = match adb_out {
-                Ok(out) if out.status.success() => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let pkgs: Vec<&str> = stdout
-                        .lines()
-                        .filter_map(|l| l.trim().strip_prefix("package:"))
-                        .collect();
+            let (apps, note) = match adb::list_packages(&ip, None) {
+                Ok(pkgs) => {
                     let mut found = Vec::new();
                     for (pkg, name, url) in KNOWN_TV_APPS {
-                        if pkgs.contains(pkg) {
+                        if pkgs.iter().any(|p| p == pkg) {
                             found.push(AppShortcut {
                                 name: (*name).to_string(),
                                 url: (*url).to_string(),
@@ -882,7 +682,7 @@ fn restore_native_window() {}
                         (found, msg)
                     }
                 }
-                _ => {
+                Err(err_msg) => {
                     let fallback: Vec<AppShortcut> = KNOWN_TV_APPS
                         .iter()
                         .map(|(_, n, u)| AppShortcut {
@@ -890,15 +690,133 @@ fn restore_native_window() {}
                             url: (*u).to_string(),
                         })
                         .collect();
-                    (
-                        fallback,
-                        "ADB (porta 5555) indisponivel - exibindo catalogo Android TV".to_string(),
-                    )
+                    (fallback, err_msg)
                 }
             };
 
             if let Ok(mut q) = events.lock() {
                 q.push(UiEvent::AppsSynced(apps, note));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_reboot(&mut self, ctx: egui::Context) {
+        let ip = extract_ip(&self.ip_input);
+        if ip.is_empty() {
+            self.status_text = "Informe o IP da TV".to_string();
+            return;
+        }
+        let was_connected = self.connected;
+        self.status_text = "Reiniciando TV...".to_string();
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let (msg, ok) = match adb::reboot_device(&ip) {
+                Ok(()) => ("TV reiniciando...".to_string(), false),
+                Err(e) => (e, was_connected),
+            };
+            if let Ok(mut q) = events.lock() {
+                q.push(UiEvent::Status(msg, ok));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_load_installed_apps(&mut self, ctx: egui::Context) {
+        if self.loading_installed_apps {
+            return;
+        }
+        let ip = extract_ip(&self.ip_input);
+        if ip.is_empty() {
+            self.apps_manager_status = "Informe o IP da TV".to_string();
+            return;
+        }
+        self.loading_installed_apps = true;
+        self.apps_manager_status = "Carregando aplicativos via ADB...".to_string();
+        let include_system = self.show_system_apps;
+        let events = self.events.clone();
+
+        thread::spawn(move || {
+            let (apps, msg) = match adb::list_packages(&ip, Some("-3")) {
+                Ok(user_pkgs_vec) => {
+                    let mut user_pkgs: std::collections::HashSet<String> =
+                        user_pkgs_vec.into_iter().collect();
+
+                    let mut list = Vec::new();
+                    for pkg in &user_pkgs {
+                        list.push(InstalledApp {
+                            name: friendly_package_name(pkg),
+                            package: pkg.clone(),
+                            is_system: false,
+                        });
+                    }
+
+                    if include_system {
+                        if let Ok(sys_pkgs) = adb::list_packages(&ip, Some("-s")) {
+                            for pkg in sys_pkgs {
+                                if user_pkgs.insert(pkg.clone()) {
+                                    list.push(InstalledApp {
+                                        name: friendly_package_name(&pkg),
+                                        package: pkg,
+                                        is_system: true,
+                                    });
+                                }
+                            }
+                        }
+                    }
+
+                    list.sort_by(|a, b| {
+                        a.is_system
+                            .cmp(&b.is_system)
+                            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                    });
+                    let note = format!("{} aplicativo(s) encontrado(s)", list.len());
+                    (list, note)
+                }
+                Err(err_msg) => (Vec::new(), err_msg),
+            };
+
+            if let Ok(mut q) = events.lock() {
+                q.push(UiEvent::InstalledAppsLoaded(apps, msg));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_uninstall_app(&mut self, pkg: String, ctx: egui::Context) {
+        let ip = extract_ip(&self.ip_input);
+        if ip.is_empty() {
+            return;
+        }
+        self.apps_manager_status = format!("Desinstalando {}...", pkg);
+        let events = self.events.clone();
+
+        thread::spawn(move || {
+            let (ok, msg) = match adb::uninstall_package(&ip, &pkg) {
+                Ok(()) => (true, format!("Desinstalado: {}", pkg)),
+                Err(e) => (false, e),
+            };
+            if let Ok(mut q) = events.lock() {
+                q.push(UiEvent::AppUninstalled(pkg, ok, msg));
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn trigger_launch_app(&mut self, pkg: String, ctx: egui::Context) {
+        let ip = extract_ip(&self.ip_input);
+        if ip.is_empty() {
+            return;
+        }
+        self.apps_manager_status = format!("Abrindo {}...", pkg);
+        let events = self.events.clone();
+        thread::spawn(move || {
+            let msg = match adb::launch_package(&ip, &pkg) {
+                Ok(()) => format!("Comando enviado para {}", pkg),
+                Err(e) => e,
+            };
+            if let Ok(mut q) = events.lock() {
+                q.push(UiEvent::AppUninstalled(String::new(), false, msg));
             }
             ctx.request_repaint();
         });
@@ -927,10 +845,34 @@ fn restore_native_window() {}
                 let ssdp_c = ssdp_names.clone();
                 let id_c = id.clone();
                 handles.push(thread::spawn(move || {
-                    let p6466 = test_port(&ip, 6466, 180);
-                    let p6467 = test_port(&ip, 6467, 180);
-                    let p8008 = test_port(&ip, 8008, 180);
-                    if !p6466 && !p6467 && !p8008 {
+                    let p6466 = test_port(&ip, 6466, 400);
+                    let p6467 = test_port(&ip, 6467, 400);
+                    let p8008 = test_port(&ip, 8008, 400);
+                    let p22 = if !p6466 && !p6467 && !p8008 {
+                        test_port(&ip, 22, 350)
+                    } else {
+                        false
+                    };
+                    if !p6466 && !p6467 && !p8008 && !p22 {
+                        return;
+                    }
+                    if p22 {
+                        let mut lname = mdns_c.get(&ip).cloned().unwrap_or_default();
+                        if lname.is_empty() {
+                            lname = read_ssh_banner(&ip);
+                        }
+                        let label = if lname.is_empty() {
+                            format!("{} [Linux SSH]", ip)
+                        } else {
+                            format!("{} - {} [Linux]", ip, lname)
+                        };
+                        if let Ok(mut f) = found_c.lock() {
+                            f.push(ScanItem {
+                                ip,
+                                label,
+                                is_tv: false,
+                            });
+                        }
                         return;
                     }
                     let mut name = if p8008 { fetch_tv_name(&ip) } else { String::new() };
@@ -945,16 +887,8 @@ fn restore_native_window() {}
                         }
                     }
                     if name.is_empty() && test_port(&ip, 5555, 120) {
-                        let target = format!("{}:5555", ip);
-                        let _ = Command::new("adb").args(["connect", &target]).output();
-                        if let Ok(out) = Command::new("adb")
-                            .args(["-s", &target, "shell", "settings", "get", "global", "device_name"])
-                            .output()
-                        {
-                            let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                            if !s.is_empty() && s != "null" {
-                                name = s;
-                            }
+                        if let Some(s) = adb::get_device_name(&ip) {
+                            name = s;
                         }
                     }
                     if name.is_empty() && p6466 {
@@ -979,7 +913,8 @@ fn restore_native_window() {}
                 let _ = h.join();
             }
 
-            let list = found.lock().map(|g| g.clone()).unwrap_or_default();
+            let mut list = found.lock().map(|g| g.clone()).unwrap_or_default();
+            list.sort_by(|a, b| b.is_tv.cmp(&a.is_tv).then_with(|| a.ip.cmp(&b.ip)));
             if let Ok(mut q) = events.lock() {
                 q.push(UiEvent::ScanDone(list));
             }
@@ -1026,6 +961,8 @@ fn restore_native_window() {}
         let tray = self.minimize_to_tray;
         let shortcuts = self.shortcuts.clone();
 
+        let existing_name = self.device_name.clone();
+
         self.show_pin_modal = false;
         self.pin_input.clear();
         self.status_text = "Validando codigo...".to_string();
@@ -1035,13 +972,17 @@ fn restore_native_window() {}
             if let Some(ps) = ps_opt {
                 match finish_pairing(ps, &pin) {
                     Ok(()) => {
-                        save_settings(&dir, &ip, true, kb, tray, &shortcuts);
+                        let mut resolved = resolve_device_name(&ip, &id);
+                        if resolved.is_empty() {
+                            resolved = existing_name;
+                        }
+                        save_settings(&dir, &ip, &resolved, true, kb, tray, &shortcuts);
                         if let Ok(s) = connect_tv(&ip, &id) {
                             if let Ok(mut g) = sess.lock() {
                                 *g = Some(s);
                             }
                             if let Ok(mut q) = events.lock() {
-                                q.push(UiEvent::Status(format!("Pareado e conectado em {}", ip), true));
+                                q.push(UiEvent::Connected(ip, resolved));
                             }
                         } else if let Ok(mut q) = events.lock() {
                             q.push(UiEvent::Status("Pareado! Clique em Conectar".to_string(), false));
@@ -1141,6 +1082,15 @@ fn draw_android_logo(ui: &mut egui::Ui, connected: bool) -> egui::Response {
 
 impl RemoteApp {
     fn exit_app(&mut self, ctx: &egui::Context) {
+        save_settings(
+            &self.base_dir,
+            &extract_ip(&self.ip_input),
+            &self.device_name,
+            self.paired,
+            self.keyboard_nav,
+            self.minimize_to_tray,
+            &self.shortcuts,
+        );
         self.force_exit = true;
         self._tray.take();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -1167,23 +1117,70 @@ impl eframe::App for RemoteApp {
                     self.connected = ok;
                     if ok { self.paired = true; }
                 }
+                UiEvent::Connected(ip, dname) => {
+                    self.connected = true;
+                    self.paired = true;
+                    if !dname.is_empty() {
+                        self.device_name = dname.clone();
+                        self.status_text = format!("Conectado em {}", dname);
+                    } else if !self.device_name.is_empty() {
+                        self.status_text = format!("Conectado em {}", self.device_name);
+                    } else {
+                        self.status_text = format!("Conectado em {}", ip);
+                    }
+                }
                 UiEvent::ScanDone(list) => {
                     self.scanning = false;
                     self.scanned_items = list;
+                    let tv_count = self.scanned_items.iter().filter(|x| x.is_tv).count();
+                    let linux_count = self
+                        .scanned_items
+                        .iter()
+                        .filter(|x| x.label.contains("[Linux"))
+                        .count();
                     if let Some(tv) = self.scanned_items.iter().find(|x| x.is_tv) {
                         self.ip_input = tv.ip.clone();
-                        self.status_text = format!("TV encontrada: {}", tv.label);
+                        let parsed = extract_name_from_label(&tv.label);
+                        if !parsed.is_empty() {
+                            self.device_name = parsed.clone();
+                            self.status_text = if linux_count > 0 {
+                                format!("{} (+{} Linux)", parsed, linux_count)
+                            } else {
+                                format!("Encontrada: {}", parsed)
+                            };
+                        } else {
+                            self.status_text = format!("{} TV(s), {} Linux", tv_count, linux_count);
+                        }
                     } else if let Some(first) = self.scanned_items.first() {
-                        self.ip_input = first.ip.clone();
-                        self.status_text = format!("Encontrado: {}", first.label);
+                        let parsed = extract_name_from_label(&first.label);
+                        if linux_count > 0 {
+                            self.status_text = format!("{} dispositivo(s) Linux", linux_count);
+                        } else if !parsed.is_empty() {
+                            self.ip_input = first.ip.clone();
+                            self.device_name = parsed.clone();
+                            self.status_text = format!("Encontrada: {}", parsed);
+                        } else {
+                            self.status_text = "Dispositivo encontrado".to_string();
+                        }
                     } else {
-                        self.status_text = "Nenhuma TV encontrada na rede".to_string();
+                        self.status_text = "Nenhum dispositivo encontrado".to_string();
                     }
                 }
                 UiEvent::AppsSynced(apps, note) => {
                     self.syncing_apps = false;
                     self.synced_apps = apps;
                     self.sync_status = note;
+                }
+                UiEvent::InstalledAppsLoaded(apps, note) => {
+                    self.loading_installed_apps = false;
+                    self.installed_apps = apps;
+                    self.apps_manager_status = note;
+                }
+                UiEvent::AppUninstalled(pkg, ok, note) => {
+                    if ok && !pkg.is_empty() {
+                        self.installed_apps.retain(|a| a.package != pkg);
+                    }
+                    self.apps_manager_status = note;
                 }
                 UiEvent::PairReady => {
                     self.show_pin_modal = true;
@@ -1212,12 +1209,21 @@ impl eframe::App for RemoteApp {
         }
 
         // Navegação e digitação pelo teclado do PC
-        if self.keyboard_nav && !self.show_pin_modal && !ctx.wants_keyboard_input() {
+        if self.keyboard_nav
+            && !self.show_pin_modal
+            && !self.show_apps_manager_modal
+            && self.pending_confirm.is_none()
+            && !ctx.wants_keyboard_input()
+        {
             let input_events = ctx.input(|i| i.events.clone());
             for ev in input_events {
                 match ev {
                     egui::Event::Text(text) => {
-                        if !text.is_empty() {
+                        if text == "+" {
+                            let _ = self.action_tx.send(TvAction::Key(24));
+                        } else if text == "-" {
+                            let _ = self.action_tx.send(TvAction::Key(25));
+                        } else if !text.is_empty() {
                             let _ = self.action_tx.send(TvAction::TypeText(text));
                         }
                     }
@@ -1260,26 +1266,56 @@ impl eframe::App for RemoteApp {
             }
         }
 
+fn accent_button(ui: &mut egui::Ui, label: &str, w: f32, h: f32, size: f32) -> egui::Response {
+    let sky = egui::Color32::from_rgb(56, 189, 248);
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .color(egui::Color32::from_rgb(10, 15, 24))
+            .size(size)
+            .strong(),
+    )
+    .fill(sky)
+    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(125, 211, 252)))
+    .rounding(egui::Rounding::same(10.0))
+    .min_size(egui::vec2(w, h));
+    ui.add(btn)
+}
+
+fn flat_button(ui: &mut egui::Ui, label: &str, w: f32, h: f32, size: f32) -> egui::Response {
+    let btn = egui::Button::new(
+        egui::RichText::new(label)
+            .color(egui::Color32::from_rgb(226, 232, 240))
+            .size(size)
+            .strong(),
+    )
+    .fill(egui::Color32::from_rgb(30, 34, 43))
+    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(55, 62, 76)))
+    .rounding(egui::Rounding::same(10.0))
+    .min_size(egui::vec2(w, h));
+    ui.add(btn)
+}
+
         let panel_frame = egui::Frame::none()
-            .fill(egui::Color32::from_rgb(10, 10, 10))
-            .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(76, 76, 76)))
-            .rounding(egui::Rounding::same(28.0))
-            .inner_margin(egui::Margin::symmetric(18.0, 14.0));
+            .fill(egui::Color32::from_rgb(17, 19, 23))
+            .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(54, 60, 74)))
+            .rounding(egui::Rounding::same(24.0))
+            .inner_margin(egui::Margin::symmetric(20.0, 16.0));
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::none()
                     .fill(egui::Color32::TRANSPARENT)
-                    .inner_margin(egui::Margin::same(6.0)),
+                    .inner_margin(egui::Margin::same(8.0)),
             )
             .show(ctx, |ui| {
                 panel_frame.show(ui, |ui| {
-                    ui.set_min_size(egui::vec2(304.0, ui.available_height()));
-                    // Header minimalista arrastável (toda a faixa superior, exceto - e X)
+                    ui.set_min_size(egui::vec2(320.0, ui.available_height()));
+                    ui.set_max_width(320.0);
+                    // Header arrastável
                     let header_top = ui.cursor().min - egui::vec2(18.0, 14.0);
                     let top_drag_rect = egui::Rect::from_min_size(
                         header_top,
-                        egui::vec2(280.0, 40.0),
+                        egui::vec2(294.0, 40.0),
                     );
                     let top_drag_resp = ui.interact(
                         top_drag_rect,
@@ -1295,12 +1331,12 @@ impl eframe::App for RemoteApp {
 
                     ui.horizontal(|ui| {
                         let _logo_resp = draw_android_logo(ui, self.connected);
-
+                        ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
-                                egui::RichText::new("ANDROID TV REMOTE")
-                                    .color(egui::Color32::from_rgb(220, 220, 220))
-                                    .size(11.5)
+                                egui::RichText::new("Controle Android TV")
+                                    .color(egui::Color32::from_rgb(241, 245, 249))
+                                    .size(13.0)
                                     .strong(),
                             ),
                         );
@@ -1310,12 +1346,13 @@ impl eframe::App for RemoteApp {
                                 .add(
                                     egui::Button::new(
                                         egui::RichText::new("X")
-                                            .color(egui::Color32::from_rgb(220, 220, 220))
-                                            .size(12.0)
+                                            .color(egui::Color32::from_rgb(148, 163, 184))
+                                            .size(11.5)
                                             .strong(),
                                     )
-                                    .frame(false)
-                                    .min_size(egui::vec2(22.0, 22.0)),
+                                    .fill(egui::Color32::from_rgb(26, 29, 36))
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .min_size(egui::vec2(24.0, 22.0)),
                                 )
                                 .clicked()
                             {
@@ -1329,12 +1366,13 @@ impl eframe::App for RemoteApp {
                                 .add(
                                     egui::Button::new(
                                         egui::RichText::new("-")
-                                            .color(egui::Color32::from_rgb(220, 220, 220))
-                                            .size(14.0)
+                                            .color(egui::Color32::from_rgb(148, 163, 184))
+                                            .size(13.0)
                                             .strong(),
                                     )
-                                    .frame(false)
-                                    .min_size(egui::vec2(22.0, 22.0)),
+                                    .fill(egui::Color32::from_rgb(26, 29, 36))
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .min_size(egui::vec2(24.0, 22.0)),
                                 )
                                 .clicked()
                             {
@@ -1349,62 +1387,124 @@ impl eframe::App for RemoteApp {
 
                     ui.add_space(10.0);
 
-                    // Linha 1: Campo de IP + dropdown de TVs encontradas + Escanear
+                    // Faixa de Status (mostra "Conectado em <Nome>" + IP)
+                    egui::Frame::none()
+                        .fill(if self.connected {
+                            egui::Color32::from_rgba_unmultiplied(56, 189, 248, 20)
+                        } else {
+                            egui::Color32::from_rgb(24, 27, 34)
+                        })
+                        .stroke(egui::Stroke::new(
+                            1.0_f32,
+                            if self.connected {
+                                egui::Color32::from_rgba_unmultiplied(56, 189, 248, 80)
+                            } else {
+                                egui::Color32::from_rgb(42, 47, 58)
+                            },
+                        ))
+                        .rounding(egui::Rounding::same(12.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 9.0))
+                        .show(ui, |ui| {
+                            ui.set_width(296.0);
+                            ui.horizontal(|ui| {
+                                let dot_color = if self.connected {
+                                    egui::Color32::from_rgb(56, 189, 248)
+                                } else {
+                                    egui::Color32::from_rgb(100, 116, 139)
+                                };
+                                let (drect, _) = ui.allocate_exact_size(egui::vec2(10.0, 14.0), egui::Sense::hover());
+                                ui.painter().circle_filled(drect.center(), 4.0, dot_color);
+                                ui.allocate_ui(egui::vec2(196.0, 16.0), |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(&self.status_text)
+                                                .size(11.5)
+                                                .strong()
+                                                .color(if self.connected {
+                                                    egui::Color32::from_rgb(241, 245, 249)
+                                                } else {
+                                                    egui::Color32::from_rgb(148, 163, 184)
+                                                }),
+                                        )
+                                        .truncate(),
+                                    );
+                                });
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    ui.label(
+                                        egui::RichText::new(extract_ip(&self.ip_input))
+                                            .size(10.0)
+                                            .color(egui::Color32::from_rgb(100, 116, 139)),
+                                    );
+                                });
+                            });
+                        });
+
+                    ui.add_space(10.0);
+
+                    // Conexão (IP + Buscar / Conectar + Parear)
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let ip_box_w = 204.0;
-                        egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(240, 240, 240))
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(200, 200, 200)))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                        let ip_box_w = 224.0;
+                        let popup_id = ui.make_persistent_id("tv_ip_popup");
+                        let mut drop_clicked = false;
+                        let ip_frame = egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(24, 27, 34))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 66)))
+                            .rounding(egui::Rounding::same(10.0))
+                            .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                             .show(ui, |ui| {
-                                ui.set_width(ip_box_w - 16.0);
+                                ui.set_width(ip_box_w - 20.0);
                                 ui.set_height(22.0);
                                 ui.horizontal(|ui| {
                                     ui.add(
                                         egui::TextEdit::singleline(&mut self.ip_input)
                                             .frame(false)
-                                            .desired_width(ip_box_w - 42.0)
-                                            .text_color(egui::Color32::from_rgb(20, 20, 20)),
+                                            .desired_width(ip_box_w - 46.0)
+                                            .text_color(egui::Color32::from_rgb(241, 245, 249)),
                                     );
                                     let drop_resp = ui.add(
                                         egui::Button::new(
                                             egui::RichText::new("v")
                                                 .size(10.0)
-                                                .color(egui::Color32::from_rgb(70, 70, 70)),
+                                                .color(egui::Color32::from_rgb(148, 163, 184)),
                                         )
                                         .frame(false)
                                         .min_size(egui::vec2(18.0, 20.0)),
                                     );
-                                    let popup_id = ui.make_persistent_id("tv_ip_popup");
                                     if drop_resp.clicked() {
-                                        ui.memory_mut(|m| m.toggle_popup(popup_id));
+                                        drop_clicked = true;
                                     }
-                                    egui::popup_below_widget(
-                                        ui,
-                                        popup_id,
-                                        &drop_resp,
-                                        egui::PopupCloseBehavior::CloseOnClick,
-                                        |ui| {
-                                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
-                                            ui.set_min_width(280.0);
-                                            if self.scanned_items.is_empty() {
-                                                ui.label("Clique em Escanear para buscar TVs");
-                                            } else {
-                                                for item in &self.scanned_items {
-                                                    if ui.selectable_label(self.ip_input == item.ip, &item.label).clicked() {
-                                                        self.ip_input = item.ip.clone();
-                                                    }
-                                                }
-                                            }
-                                        },
-                                    );
                                 });
                             });
+                        if drop_clicked {
+                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                        }
+                        egui::popup_below_widget(
+                            ui,
+                            popup_id,
+                            &ip_frame.response,
+                            egui::PopupCloseBehavior::CloseOnClick,
+                            |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                                ui.set_min_width(304.0);
+                                if self.scanned_items.is_empty() {
+                                    ui.label("Clique em Buscar para procurar TVs");
+                                } else {
+                                    for item in &self.scanned_items {
+                                        if ui.selectable_label(self.ip_input == item.ip, &item.label).clicked() {
+                                            self.ip_input = item.ip.clone();
+                                            let parsed = extract_name_from_label(&item.label);
+                                            if !parsed.is_empty() {
+                                                self.device_name = parsed;
+                                            }
+                                        }
+                                    }
+                                }
+                            },
+                        );
 
-                        let scan_lbl = if self.scanning { "Buscando..." } else { "Escanear" };
-                        if bw_button(ui, scan_lbl, 92.0, 32.0, false, true, 11.5).clicked() {
+                        let scan_lbl = if self.scanning { "..." } else { "Buscar" };
+                        if flat_button(ui, scan_lbl, 88.0, 32.0, 11.0).clicked() {
                             ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
                             self.trigger_scan(ctx.clone());
                         }
@@ -1412,44 +1512,71 @@ impl eframe::App for RemoteApp {
 
                     ui.add_space(8.0);
 
-                    // Linha 2: Conectar / Parear
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        if bw_button(ui, "Conectar", 148.0, 34.0, true, true, 11.5).clicked() {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if accent_button(ui, "Conectar", 84.0, 34.0, 11.0).clicked() {
                             ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
                             self.status_text = "Conectando...".to_string();
                             self.trigger_connect(ctx.clone());
                         }
-                        if bw_button(ui, "Parear", 148.0, 34.0, false, true, 11.5).clicked() {
+                        if flat_button(ui, "Parear", 68.0, 34.0, 11.0).clicked() {
                             self.trigger_start_pair(ctx.clone());
                         }
-                    });
-
-                    ui.add_space(8.0);
-
-                    ui.vertical_centered(|ui| {
-                        ui.label(
-                            egui::RichText::new(&self.status_text)
-                                .size(11.0)
-                                .color(if self.connected {
-                                    egui::Color32::from_rgb(230, 230, 230)
-                                } else {
-                                    egui::Color32::from_rgb(150, 150, 150)
-                                }),
-                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Reiniciar")
+                                        .color(egui::Color32::from_rgb(253, 224, 71))
+                                        .size(11.0)
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(56, 46, 20))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgb(161, 122, 40),
+                                ))
+                                .rounding(egui::Rounding::same(10.0))
+                                .min_size(egui::vec2(76.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
+                            self.pending_confirm = Some(ConfirmAction::Reboot);
+                        }
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new("Desligar")
+                                        .color(egui::Color32::from_rgb(252, 165, 165))
+                                        .size(11.0)
+                                        .strong(),
+                                )
+                                .fill(egui::Color32::from_rgb(56, 22, 26))
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    egui::Color32::from_rgb(150, 52, 60),
+                                ))
+                                .rounding(egui::Rounding::same(10.0))
+                                .min_size(egui::vec2(74.0, 34.0)),
+                            )
+                            .clicked()
+                        {
+                            ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
+                            self.pending_confirm = Some(ConfirmAction::Shutdown);
+                        }
                     });
 
                     ui.add_space(12.0);
 
-                    // Campo para digitar e enviar texto para a TV
+                    // Enviar Texto para a TV
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
-                        let txt_w = 212.0;
+                        let txt_w = 224.0;
                         let mut send_now = false;
                         egui::Frame::none()
-                            .fill(egui::Color32::from_rgb(24, 24, 24))
-                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(56, 56, 56)))
-                            .rounding(egui::Rounding::same(8.0))
+                            .fill(egui::Color32::from_rgb(24, 27, 34))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 66)))
+                            .rounding(egui::Rounding::same(10.0))
                             .inner_margin(egui::Margin::symmetric(10.0, 5.0))
                             .show(ui, |ui| {
                                 ui.set_width(txt_w - 20.0);
@@ -1457,9 +1584,9 @@ impl eframe::App for RemoteApp {
                                 let resp = ui.add(
                                     egui::TextEdit::singleline(&mut self.tv_text_input)
                                         .frame(false)
-                                        .hint_text("Digitar texto na TV...")
+                                        .hint_text("Enviar texto para a TV...")
                                         .desired_width(txt_w - 24.0)
-                                        .text_color(egui::Color32::WHITE),
+                                        .text_color(egui::Color32::from_rgb(241, 245, 249)),
                                 );
                                 if (resp.has_focus() || resp.lost_focus())
                                     && ctx.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1468,7 +1595,7 @@ impl eframe::App for RemoteApp {
                                 }
                             });
 
-                        if bw_button(ui, "Enviar", 84.0, 32.0, true, true, 11.0).clicked() {
+                        if accent_button(ui, "Enviar", 88.0, 32.0, 11.0).clicked() {
                             send_now = true;
                         }
 
@@ -1483,83 +1610,107 @@ impl eframe::App for RemoteApp {
                         }
                     });
 
-                    ui.add_space(12.0);
+                    ui.add_space(8.0);
 
-                    // Guia de navegação pelo teclado
+                    // Barra rápida de ações
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 5.0;
+                        if flat_button(ui, "Home", 60.0, 30.0, 10.5).clicked() {
+                            let _ = self.action_tx.send(TvAction::Key(3));
+                        }
+                        if flat_button(ui, "Mudo", 60.0, 30.0, 10.5).clicked() {
+                            let _ = self.action_tx.send(TvAction::Key(164));
+                        }
+                        if flat_button(ui, "Vol -", 60.0, 30.0, 10.5).clicked() {
+                            let _ = self.action_tx.send(TvAction::Key(25));
+                        }
+                        if flat_button(ui, "Vol +", 60.0, 30.0, 10.5).clicked() {
+                            let _ = self.action_tx.send(TvAction::Key(24));
+                        }
+                        if flat_button(ui, "Config", 60.0, 30.0, 10.5).clicked() {
+                            let _ = self.action_tx.send(TvAction::Key(176));
+                        }
+                    });
+
+                    ui.add_space(8.0);
+
+                    if flat_button(ui, "Gerenciar Aplicativos Instalados", 320.0, 32.0, 11.5).clicked() {
+                        ctx.memory_mut(|m| m.surrender_focus(egui::Id::NULL));
+                        self.show_apps_manager_modal = true;
+                        self.trigger_load_installed_apps(ctx.clone());
+                    }
+
+                    ui.add_space(10.0);
+
+                    // Grade Compacta de Atalhos do Teclado (2 colunas)
                     egui::Frame::none()
-                        .fill(egui::Color32::from_rgb(16, 16, 16))
-                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 44, 44)))
-                        .rounding(egui::Rounding::same(16.0))
-                        .inner_margin(egui::Margin::symmetric(16.0, 14.0))
+                        .fill(egui::Color32::from_rgb(22, 25, 31))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(38, 43, 54)))
+                        .rounding(egui::Rounding::same(14.0))
+                        .inner_margin(egui::Margin::symmetric(12.0, 12.0))
                         .show(ui, |ui| {
-                            ui.set_width(272.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("NAVEGACAO PELO TECLADO")
-                                        .size(12.0)
-                                        .strong()
-                                        .color(egui::Color32::WHITE),
-                                );
-                                ui.add_space(4.0);
-                                ui.label(
-                                    egui::RichText::new("Use o teclado do PC para controlar a TV:")
-                                        .size(10.5)
-                                        .color(egui::Color32::from_rgb(165, 165, 165)),
-                                );
-                            });
-                            ui.add_space(10.0);
+                            ui.set_width(296.0);
+                            ui.label(
+                                egui::RichText::new("TECLADO DO PC")
+                                    .size(10.0)
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(148, 163, 184)),
+                            );
+                            ui.add_space(6.0);
 
-                            let mut key_row = |key_label: &str, desc: &str| {
-                                ui.horizontal(|ui| {
-                                    ui.add(
-                                        egui::Button::new(
-                                            egui::RichText::new(key_label)
-                                                .size(10.5)
-                                                .strong()
-                                                .color(egui::Color32::WHITE),
-                                        )
-                                        .fill(egui::Color32::from_rgb(30, 30, 30))
-                                        .stroke(egui::Stroke::new(
-                                            1.0_f32,
-                                            egui::Color32::from_rgb(65, 65, 65),
-                                        ))
-                                        .rounding(egui::Rounding::same(6.0))
-                                        .min_size(egui::vec2(88.0, 24.0))
-                                        .sense(egui::Sense::hover()),
-                                    );
-                                    ui.add_space(8.0);
-                                    ui.label(
-                                        egui::RichText::new(desc)
-                                            .size(11.0)
-                                            .color(egui::Color32::from_rgb(215, 215, 215)),
-                                    );
-                                });
+                            let key_chip = |ui: &mut egui::Ui, k: &str, d: &str| {
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(28, 32, 40))
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(46, 52, 64)))
+                                    .rounding(egui::Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(126.0);
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(k)
+                                                    .size(10.5)
+                                                    .strong()
+                                                    .color(egui::Color32::from_rgb(56, 189, 248)),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(d)
+                                                    .size(10.5)
+                                                    .color(egui::Color32::from_rgb(203, 213, 225)),
+                                            );
+                                        });
+                                    });
                             };
 
-                            key_row("Setas", "Mover foco na TV");
-                            key_row("Enter", "Confirmar / OK");
-                            key_row("Esc", "Voltar");
-                            key_row("Espaco", "Play / Pause");
-
-                            ui.add_space(8.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(
-                                    egui::RichText::new("Mantenha esta janela em foco para navegar.")
-                                        .size(10.0)
-                                        .color(egui::Color32::from_rgb(130, 130, 130)),
-                                );
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                key_chip(ui, "Setas", "Navegar");
+                                key_chip(ui, "Enter", "Confirmar");
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                key_chip(ui, "Esc", "Voltar");
+                                key_chip(ui, "+ / -", "Volume");
+                            });
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
+                                key_chip(ui, "Espaco", "Play/Pause");
+                                key_chip(ui, "A-Z", "Digitar");
                             });
                         });
 
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
 
-                    // Opções
+                    // Rodapé
                     ui.vertical_centered(|ui| {
                         let r2 = ui.checkbox(&mut self.minimize_to_tray, "Minimizar na bandeja ao fechar/minimizar");
                         if r2.changed() {
                             save_settings(
                                 &self.base_dir,
                                 &extract_ip(&self.ip_input),
+                                &self.device_name,
                                 self.paired,
                                 self.keyboard_nav,
                                 self.minimize_to_tray,
@@ -1721,6 +1872,7 @@ impl eframe::App for RemoteApp {
                         save_settings(
                             &self.base_dir,
                             &extract_ip(&self.ip_input),
+                            &self.device_name,
                             self.paired,
                             self.keyboard_nav,
                             self.minimize_to_tray,
@@ -1733,6 +1885,244 @@ impl eframe::App for RemoteApp {
                         if bw_button(ui, "Fechar", 120.0, 30.0, false, true, 11.0).clicked() {
                             self.show_shortcuts_modal = false;
                         }
+                    });
+                });
+        }
+
+        // Modal Gerenciador de Aplicativos Instalados (ADB)
+        if self.show_apps_manager_modal {
+            egui::Window::new("apps_manager_dialog")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(18, 21, 28))
+                        .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(56, 189, 248)))
+                        .rounding(egui::Rounding::same(16.0))
+                        .inner_margin(egui::Margin::same(16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(336.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("APLICATIVOS DA TV")
+                                .size(13.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if flat_button(ui, "Fechar", 64.0, 26.0, 10.5).clicked() {
+                                self.show_apps_manager_modal = false;
+                            }
+                            let ref_lbl = if self.loading_installed_apps { "..." } else { "Atualizar" };
+                            if flat_button(ui, ref_lbl, 72.0, 26.0, 10.5).clicked() {
+                                self.trigger_load_installed_apps(ctx.clone());
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        egui::Frame::none()
+                            .fill(egui::Color32::from_rgb(24, 27, 34))
+                            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 66)))
+                            .rounding(egui::Rounding::same(8.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
+                            .show(ui, |ui| {
+                                ui.set_width(196.0);
+                                ui.add(
+                                    egui::TextEdit::singleline(&mut self.apps_filter)
+                                        .frame(false)
+                                        .hint_text("Filtrar aplicativo...")
+                                        .desired_width(190.0)
+                                        .text_color(egui::Color32::from_rgb(241, 245, 249)),
+                                );
+                            });
+                        if ui.checkbox(&mut self.show_system_apps, "Sistema").changed() {
+                            self.trigger_load_installed_apps(ctx.clone());
+                        }
+                    });
+
+                    ui.add_space(6.0);
+                    if !self.apps_manager_status.is_empty() {
+                        ui.label(
+                            egui::RichText::new(&self.apps_manager_status)
+                                .size(10.5)
+                                .color(egui::Color32::from_rgb(148, 163, 184)),
+                        );
+                        ui.add_space(6.0);
+                    }
+
+                    let filter = self.apps_filter.trim().to_lowercase();
+                    let filtered: Vec<InstalledApp> = self
+                        .installed_apps
+                        .iter()
+                        .filter(|a| {
+                            filter.is_empty()
+                                || a.name.to_lowercase().contains(&filter)
+                                || a.package.to_lowercase().contains(&filter)
+                        })
+                        .cloned()
+                        .collect();
+
+                    egui::ScrollArea::vertical()
+                        .max_height(280.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            if filtered.is_empty() && !self.loading_installed_apps {
+                                ui.label(
+                                    egui::RichText::new("Nenhum aplicativo encontrado.")
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                );
+                            }
+                            for app in filtered {
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(24, 28, 36))
+                                    .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(40, 46, 58)))
+                                    .rounding(egui::Rounding::same(10.0))
+                                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                    .show(ui, |ui| {
+                                        ui.set_width(308.0);
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.set_width(170.0);
+                                                let title = if app.is_system {
+                                                    format!("{} [Sis]", app.name)
+                                                } else {
+                                                    app.name.clone()
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(title)
+                                                        .size(11.5)
+                                                        .strong()
+                                                        .color(egui::Color32::from_rgb(241, 245, 249)),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(&app.package)
+                                                        .size(9.5)
+                                                        .color(egui::Color32::from_rgb(148, 163, 184)),
+                                                );
+                                            });
+                                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                if ui
+                                                    .add(
+                                                        egui::Button::new(
+                                                            egui::RichText::new("Desinstalar")
+                                                                .color(egui::Color32::from_rgb(252, 165, 165))
+                                                                .size(10.0)
+                                                                .strong(),
+                                                        )
+                                                        .fill(egui::Color32::from_rgb(56, 22, 26))
+                                                        .stroke(egui::Stroke::new(
+                                                            1.0_f32,
+                                                            egui::Color32::from_rgb(150, 52, 60),
+                                                        ))
+                                                        .rounding(egui::Rounding::same(7.0))
+                                                        .min_size(egui::vec2(72.0, 26.0)),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    self.pending_confirm = Some(ConfirmAction::UninstallApp(
+                                                        app.package.clone(),
+                                                        app.name.clone(),
+                                                    ));
+                                                }
+                                                if flat_button(ui, "Abrir", 48.0, 26.0, 10.0).clicked() {
+                                                    self.trigger_launch_app(app.package.clone(), ctx.clone());
+                                                }
+                                            });
+                                        });
+                                    });
+                                ui.add_space(5.0);
+                            }
+                        });
+                });
+        }
+
+        // Modal de Confirmação para ações críticas
+        if let Some(action) = self.pending_confirm.clone() {
+            egui::Window::new("confirm_dialog")
+                .title_bar(false)
+                .collapsible(false)
+                .resizable(false)
+                .order(egui::Order::Foreground)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .frame(
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(18, 21, 28))
+                        .stroke(egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(245, 158, 11)))
+                        .rounding(egui::Rounding::same(16.0))
+                        .inner_margin(egui::Margin::same(16.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.set_width(270.0);
+                    let (title, body) = match &action {
+                        ConfirmAction::Reboot => (
+                            "REINICIAR TV",
+                            "Deseja realmente reiniciar o Android TV agora?".to_string(),
+                        ),
+                        ConfirmAction::Shutdown => (
+                            "DESLIGAR TV",
+                            "Deseja realmente desligar/suspender o Android TV?".to_string(),
+                        ),
+                        ConfirmAction::UninstallApp(pkg, name) => (
+                            "DESINSTALAR APP",
+                            format!("Deseja desinstalar {} ({}) da TV?", name, pkg),
+                        ),
+                    };
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(title)
+                                .size(13.0)
+                                .strong()
+                                .color(egui::Color32::WHITE),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new(body)
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(203, 213, 225)),
+                        );
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if flat_button(ui, "Cancelar", 126.0, 32.0, 11.0).clicked() {
+                                self.pending_confirm = None;
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Confirmar")
+                                            .color(egui::Color32::from_rgb(252, 165, 165))
+                                            .size(11.0)
+                                            .strong(),
+                                    )
+                                    .fill(egui::Color32::from_rgb(56, 22, 26))
+                                    .stroke(egui::Stroke::new(
+                                        1.0_f32,
+                                        egui::Color32::from_rgb(150, 52, 60),
+                                    ))
+                                    .rounding(egui::Rounding::same(10.0))
+                                    .min_size(egui::vec2(126.0, 32.0)),
+                                )
+                                .clicked()
+                            {
+                                self.pending_confirm = None;
+                                match action {
+                                    ConfirmAction::Reboot => self.trigger_reboot(ctx.clone()),
+                                    ConfirmAction::Shutdown => {
+                                        let _ = self.action_tx.send(TvAction::Sleep);
+                                    }
+                                    ConfirmAction::UninstallApp(pkg, _) => {
+                                        self.trigger_uninstall_app(pkg, ctx.clone());
+                                    }
+                                }
+                            }
+                        });
                     });
                 });
         }
@@ -1847,7 +2237,7 @@ impl eframe::App for RemoteApp {
 fn main() -> eframe::Result<()> {
     let rgba = create_android_icon_rgba(32);
     let vp = egui::ViewportBuilder::default()
-        .with_inner_size([352.0, 616.0])
+        .with_inner_size([376.0, 594.0])
         .with_decorations(false)
         .with_transparent(true)
         .with_resizable(false)
